@@ -1,7 +1,9 @@
 package com.y.cleaner
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -44,6 +46,11 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
         super.onDestroy()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::status.isInitialized) updatePermissionStatus()
     }
 
     private fun buildInterface() {
@@ -97,8 +104,14 @@ class MainActivity : Activity() {
         val cacheButton = makeButton("مسح كاش كل التطبيقات بشيزوكو")
         cacheButton.setOnClickListener { requestSystemCacheClear() }
 
+        val unclassifiedButton = makeButton("فحص الملفات غير المصنفة")
+        unclassifiedButton.setOnClickListener { scanUnclassified() }
+
+        val ramButton = makeButton("تنظيف الرامات")
+        ramButton.setOnClickListener { cleanRam() }
+
         val note = TextView(this).apply {
-            text = "ملاحظة: مسح كاش كل التطبيقات يحتاج تطبيق شيزوكو شغال ومفعّل."
+            text = "ملاحظة: مسح الكاش وتنظيف الرامات يحتاج تطبيق شيزوكو شغال ومفعّل."
             textSize = 13f
             setTextColor(0xFFAAAAAA.toInt())
             setPadding(8, 24, 8, 8)
@@ -112,6 +125,8 @@ class MainActivity : Activity() {
         root.addView(result)
         root.addView(cleanButton)
         root.addView(cacheButton)
+        root.addView(unclassifiedButton)
+        root.addView(ramButton)
         root.addView(note)
 
         scroll.addView(root)
@@ -162,11 +177,6 @@ class MainActivity : Activity() {
                 )
             }
         }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        if (::status.isInitialized) updatePermissionStatus()
     }
 
     private fun startScan() {
@@ -270,6 +280,80 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun scanUnclassified() {
+        if (!hasFilePermission()) {
+            requestFilePermission()
+            return
+        }
+
+        result.text = "جاري فحص الملفات غير المصنفة..."
+        cleanButton.isEnabled = false
+
+        Thread {
+            val known = setOf(
+                "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic",
+                "mp4", "mkv", "avi", "mov", "3gp", "webm",
+                "mp3", "wav", "ogg", "m4a", "aac", "flac",
+                "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt",
+                "zip", "rar", "7z", "tar", "gz",
+                "apk", "obb"
+            )
+
+            val found = mutableListOf<File>()
+            val base = Environment.getExternalStorageDirectory()
+
+            fun walk(dir: File) {
+                val children = try {
+                    dir.listFiles() ?: return
+                } catch (_: Exception) {
+                    return
+                }
+
+                for (file in children) {
+                    try {
+                        if (file.name == "Android") continue
+                        if (file.isDirectory) {
+                            walk(file)
+                            continue
+                        }
+                        if (!file.isFile || !file.canRead()) continue
+                        if (file.length() == 0L) continue
+
+                        val ext = file.extension.lowercase(Locale.ROOT)
+                        if (ext.isEmpty() || ext !in known) {
+                            found.add(file)
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+
+            walk(base)
+            found.sortByDescending { it.length() }
+
+            val bytes = found.sumOf {
+                try { it.length() } catch (_: Exception) { 0L }
+            }
+
+            val preview = found.take(20).joinToString("\n") {
+                "${it.name}  (${formatSize(it.length())})"
+            }
+
+            runOnUiThread {
+                junkFiles.clear()
+                junkFiles.addAll(found)
+                totalBytes = bytes
+
+                result.text =
+                    "الملفات غير المصنفة: ${found.size}\n" +
+                    "حجمها الكلي: ${formatSize(bytes)}\n\n" +
+                    if (found.isEmpty()) "مفيش ملفات غير مصنفة" else "أكبرها:\n$preview"
+
+                cleanButton.isEnabled = found.isNotEmpty()
+            }
+        }.start()
+    }
+
     private fun confirmClean() {
         if (junkFiles.isEmpty()) return
 
@@ -321,49 +405,90 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun runShizukuCommand(command: String): Int {
+        val method = Shizuku::class.java.getDeclaredMethod(
+            "newProcess",
+            Array<String>::class.java,
+            Array<String>::class.java,
+            String::class.java
+        )
+        method.isAccessible = true
+
+        val process = method.invoke(
+            null,
+            arrayOf("sh", "-c", command),
+            null,
+            null
+        ) as Process
+
+        process.inputStream.bufferedReader().readText()
+        process.errorStream.bufferedReader().readText()
+        return process.waitFor()
+    }
+
     private fun clearAllAppCache() {
         result.text = "جاري مسح كاش كل التطبيقات..."
 
         Thread {
-            var message: String
-            try {
-                val method = Shizuku::class.java.getDeclaredMethod(
-                    "newProcess",
-                    Array<String>::class.java,
-                    Array<String>::class.java,
-                    String::class.java
-                )
-                method.isAccessible = true
-
-                val process = method.invoke(
-                    null,
-                    arrayOf("sh", "-c", "pm trim-caches 999G"),
-                    null,
-                    null
-                ) as Process
-
-                val output = process.inputStream.bufferedReader().readText()
-                val error = process.errorStream.bufferedReader().readText()
-                val exitCode = process.waitFor()
-
-                message = if (exitCode == 0) {
+            val message = try {
+                val exitCode = runShizukuCommand("pm trim-caches 999G")
+                if (exitCode == 0) {
                     "تم مسح كاش كل التطبيقات بنجاح"
                 } else {
-                    "فشل مسح الكاش\n$output\n$error"
+                    "فشل مسح الكاش، كود الخطأ: $exitCode"
                 }
             } catch (e: Exception) {
-                message = "حصل خطأ: ${e.message}"
+                "حصل خطأ: ${e.message}"
             }
 
-            runOnUiThread {
-                result.text = message
+            runOnUiThread { result.text = message }
+        }.start()
+    }
+
+    private fun ramInfo(): String {
+        val manager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val info = ActivityManager.MemoryInfo()
+        manager.getMemoryInfo(info)
+
+        val total = info.totalMem
+        val available = info.availMem
+        val used = total - available
+        val percent = if (total > 0) used * 100 / total else 0
+
+        return "الرام الكلية: ${formatSize(total)}\n" +
+            "المستخدمة: ${formatSize(used)} ($percent%)\n" +
+            "المتاحة: ${formatSize(available)}"
+    }
+
+    private fun cleanRam() {
+        if (!Shizuku.pingBinder()) {
+            result.text = ramInfo() + "\n\nشيزوكو مش شغال، فمش هقدر أنضف الخلفية."
+            return
+        }
+
+        if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+            Shizuku.requestPermission(1001)
+            return
+        }
+
+        result.text = ramInfo() + "\n\nجاري تنظيف الرامات..."
+
+        Thread {
+            val message = try {
+                runShizukuCommand("am kill-all")
+                Thread.sleep(1000)
+                "تم تنظيف تطبيقات الخلفية\n\n" + ramInfo()
+            } catch (e: Exception) {
+                "حصل خطأ: ${e.message}"
             }
+
+            runOnUiThread { result.text = message }
         }.start()
     }
 
     private fun showMessage(text: String) {
         AlertDialog.Builder(this)
-            .setTitle("تنظيف الكاش")
+            .setTitle("تنبيه")
             .setMessage(text)
             .setPositiveButton("حسنًا", null)
             .show()
