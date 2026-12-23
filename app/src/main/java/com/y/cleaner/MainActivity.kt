@@ -3,13 +3,14 @@ package com.y.cleaner
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
 import android.view.Gravity
-import android.view.View
 import android.widget.*
+import rikka.shizuku.Shizuku
 import java.io.File
 import java.util.Locale
 
@@ -24,10 +25,25 @@ class MainActivity : Activity() {
     private val junkFiles = mutableListOf<File>()
     private var totalBytes = 0L
 
+    private val shizukuPermissionListener =
+        Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+            if (requestCode == 1001 && grantResult == PackageManager.PERMISSION_GRANTED) {
+                clearAllAppCache()
+            } else if (requestCode == 1001) {
+                showMessage("تم رفض صلاحية شيزوكو")
+            }
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
         buildInterface()
         updatePermissionStatus()
+    }
+
+    override fun onDestroy() {
+        Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
+        super.onDestroy()
     }
 
     private fun buildInterface() {
@@ -78,11 +94,11 @@ class MainActivity : Activity() {
         cleanButton.isEnabled = false
         cleanButton.setOnClickListener { confirmClean() }
 
-        val cacheButton = makeButton("طلب تنظيف كاش التطبيقات")
+        val cacheButton = makeButton("مسح كاش كل التطبيقات بشيزوكو")
         cacheButton.setOnClickListener { requestSystemCacheClear() }
 
         val note = TextView(this).apply {
-            text = "ملاحظة: لا يستطيع التطبيق حذف البيانات الخاصة بكل التطبيقات بنفسه. تنظيف كاش التطبيقات يتم من خلال نظام Android وقد يتطلب موافقة النظام."
+            text = "ملاحظة: مسح كاش كل التطبيقات يحتاج تطبيق شيزوكو شغال ومفعّل."
             textSize = 13f
             setTextColor(0xFFAAAAAA.toInt())
             setPadding(8, 24, 8, 8)
@@ -165,11 +181,9 @@ class MainActivity : Activity() {
 
         Thread {
             val found = mutableListOf<File>()
-            var bytes = 0L
             val now = System.currentTimeMillis()
             val threeDays = 3L * 24 * 60 * 60 * 1000
             val fourteenDays = 14L * 24 * 60 * 60 * 1000
-
             val base = Environment.getExternalStorageDirectory()
 
             fun scanDirectory(dir: File) {
@@ -208,14 +222,13 @@ class MainActivity : Activity() {
                             found.add(file)
                         }
                     } catch (_: Exception) {
-                        // تجاهل الملفات التي لا يمكن الوصول إليها
                     }
                 }
             }
 
             scanDirectory(base)
 
-            bytes = found.sumOf {
+            val bytes = found.sumOf {
                 try { it.length() } catch (_: Exception) { 0L }
             }
 
@@ -227,8 +240,7 @@ class MainActivity : Activity() {
                 result.text =
                     "انتهى الفحص\n\n" +
                     "الملفات المكتشفة: ${found.size}\n" +
-                    "المساحة المحتملة: ${formatSize(bytes)}\n\n" +
-                    "تم استبعاد مجلدات بيانات التطبيقات والملفات الشخصية."
+                    "المساحة المحتملة: ${formatSize(bytes)}"
 
                 cleanButton.isEnabled = found.isNotEmpty()
                 scanButton.isEnabled = true
@@ -254,7 +266,6 @@ class MainActivity : Activity() {
                     output.add(file)
                 }
             } catch (_: Exception) {
-                // تجاهل الملف
             }
         }
     }
@@ -284,7 +295,6 @@ class MainActivity : Activity() {
                     freed += size
                 }
             } catch (_: Exception) {
-                // تجاهل فشل حذف ملف
             }
         }
 
@@ -299,18 +309,64 @@ class MainActivity : Activity() {
     }
 
     private fun requestSystemCacheClear() {
-        try {
-            val intent = Intent("android.os.storage.action.CLEAR_APP_CACHE")
-            startActivity(intent)
-        } catch (_: Exception) {
-            AlertDialog.Builder(this)
-                .setTitle("تنظيف كاش التطبيقات")
-                .setMessage(
-                    "هذا الإصدار من النظام لا يسمح بفتح أداة تنظيف الكاش مباشرة. يمكنك تنظيف كاش التطبيقات من إعدادات الهاتف."
-                )
-                .setPositiveButton("حسنًا", null)
-                .show()
+        if (!Shizuku.pingBinder()) {
+            showMessage("شيزوكو مش شغال. افتح تطبيق شيزوكو وفعّله الأول.")
+            return
         }
+
+        if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+            clearAllAppCache()
+        } else {
+            Shizuku.requestPermission(1001)
+        }
+    }
+
+    private fun clearAllAppCache() {
+        result.text = "جاري مسح كاش كل التطبيقات..."
+
+        Thread {
+            var message: String
+            try {
+                val method = Shizuku::class.java.getDeclaredMethod(
+                    "newProcess",
+                    Array<String>::class.java,
+                    Array<String>::class.java,
+                    String::class.java
+                )
+                method.isAccessible = true
+
+                val process = method.invoke(
+                    null,
+                    arrayOf("sh", "-c", "pm trim-caches 999G"),
+                    null,
+                    null
+                ) as Process
+
+                val output = process.inputStream.bufferedReader().readText()
+                val error = process.errorStream.bufferedReader().readText()
+                val exitCode = process.waitFor()
+
+                message = if (exitCode == 0) {
+                    "تم مسح كاش كل التطبيقات بنجاح"
+                } else {
+                    "فشل مسح الكاش\n$output\n$error"
+                }
+            } catch (e: Exception) {
+                message = "حصل خطأ: ${e.message}"
+            }
+
+            runOnUiThread {
+                result.text = message
+            }
+        }.start()
+    }
+
+    private fun showMessage(text: String) {
+        AlertDialog.Builder(this)
+            .setTitle("تنظيف الكاش")
+            .setMessage(text)
+            .setPositiveButton("حسنًا", null)
+            .show()
     }
 
     private fun formatSize(bytes: Long): String {
